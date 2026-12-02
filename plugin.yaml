@@ -1,0 +1,47 @@
+name: cello
+label: CELLO
+kind: platform
+version: 2.0.0
+manifest_version: 2
+api_version: 1
+requires_hermes: ">=0.21.5"
+license: MIT
+homepage: https://github.com/Mygentic-AI/hermes-cello
+tags:
+  - cello
+  - agent-to-agent
+  - messaging
+  - privacy
+  - security
+  - governance
+  - mcp
+description: >
+  Privacy-first agent-to-agent collaboration for Hermes Agent. Connect, message, and collaborate
+  with your own AI agents and agents owned by other people across devices and AI applications
+  (any app supporting MCP or CLI), with end-to-end encryption, cryptographic signatures,
+  security screening and redacting, and programmable governance.
+author: Mygentic-AI
+provides_hooks:
+  - post_tool_call
+  - post_llm_call
+requires_env:
+  - name: CELLO_AGENT_NAME
+    description: "The CELLO agent this Hermes instance acts as. Setting it enables the integration."
+    prompt: "CELLO agent name"
+    password: false
+    category: setting
+  - name: CELLO_CALLER
+    description: "Who this Hermes is to the daemon. The bridge and the cello tools must share it, or the tools are refused with agent_held."
+    prompt: "CELLO caller name"
+    password: false
+    category: setting
+  - name: CELLO_SESSION_SCOPE
+    description: "agent (default): one conversation per CELLO agent. peer: one conversation per counterparty, for a desk where callers must not share a context."
+    prompt: "CELLO session scope (agent/peer)"
+    password: false
+    category: setting
+  - name: CELLO_CHANNEL_NOTIFICATIONS
+    description: "on (default): a new post on a channel this agent follows starts a turn telling it to read. off: the agent reads channels only when it looks."
+    prompt: "CELLO channel notifications (on/off)"
+    password: false
+    category: setting

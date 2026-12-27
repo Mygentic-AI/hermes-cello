@@ -108,8 +108,6 @@ OPERATOR_HEADING = "[CELLO: your human operator answered through a notifier. Thi
 # not in the gateway this adapter runs in. Each such process listens on its own socket here, and the gateway hands it
 # a notification for one of its chats.
 CLIENT_HANDOFF_TIMEOUT_SECONDS = 10.0
-# The Desktop host is installed after plugins load. A process that has none by then hosts no chats.
-CLIENT_HOST_WAIT_SECONDS = 600.0
 # The daemon says a session has closed before the other side's close comes through screening, and that close still
 # belongs in the chat that opened the session. Session ids are never reused, so a binding kept a while misroutes nothing.
 BINDING_GRACE_SECONDS = 300.0
@@ -345,11 +343,10 @@ def _operator_replies(page: Any) -> List[Dict[str, Any]]:
 class CelloAdapter(BasePlatformAdapter):
     """Daemon socket in. Out is the model's own cello_send, so send() here delivers nothing."""
 
-    def __init__(self, config: PlatformConfig, ctx: Any = None):
+    def __init__(self, config: PlatformConfig, ctx: Any = None, home: Optional[Path] = None):
         super().__init__(config, Platform("cello"))
         self._ctx: Any = ctx if ctx is not None else _PLUGIN_CTX
-        plugin_home = getattr(getattr(self._ctx, "_manager", None), "home_path", None)
-        self._home: Path = Path(plugin_home) if plugin_home else _hermes_home()
+        self._home: Path = Path(home) if home is not None else _hermes_home()
         extra = config.extra or {}
         self._agent_name: str = str(extra.get("agent_name") or _get_cello_env("CELLO_AGENT_NAME")).strip()
         self._agent_id: Optional[str] = None
@@ -821,18 +818,37 @@ class CelloAdapter(BasePlatformAdapter):
             return
         await super().handle_message(event)
 
-    async def _start_turn(self, chat_id: str, user_id: str, text: str, raw: Dict[str, Any], kind: str, chat_name: str = "CELLO", user_name: str = "CELLO") -> None:
+    async def _start_turn(
+        self,
+        chat_id: str,
+        user_id: str,
+        text: str,
+        raw: Dict[str, Any],
+        kind: str,
+        chat_name: str = "CELLO",
+        user_name: str = "CELLO",
+        *,
+        internal: bool = False,
+        is_bot: bool = False,
+    ) -> None:
         landing = self._landing_for(raw.get("session_id") if isinstance(raw, dict) else None)
         if landing and await self._wake_landing(landing, text):
             return
-        source = self.build_source(chat_id=chat_id, chat_name=chat_name, chat_type="dm", user_id=user_id, user_name=user_name)
+        source = self.build_source(
+            chat_id=chat_id,
+            chat_name=chat_name,
+            chat_type="dm",
+            user_id=user_id,
+            user_name=user_name,
+            is_bot=is_bot,
+        )
         await self.handle_message(MessageEvent(
             text=text,
             message_type=MessageType.TEXT,
             source=source,
             raw_message=raw,
             message_id="cello-" + kind + "-" + uuid.uuid4().hex[:8],
-            internal=True,
+            internal=internal,
         ))
 
     # ------------------------------------------------------------------ bells
@@ -857,11 +873,11 @@ class CelloAdapter(BasePlatformAdapter):
             logger.info("[cello] A long message on session %s is still being screened", data.get("session_id"))
         elif kind == "agent_status":
             how = "See it with cello_agent_status(agent=\"" + self._agent_name + "\")." if self._has_tool("cello_agent_status") else "Tell your operator, who can see it with: cello agent-status --agent " + self._agent_name
-            await self._start_turn(self._agent_name, "cello-daemon", "[CELLO] This agent's status has changed. " + how, data, "status")
+            await self._start_turn(self._agent_name, "cello-daemon", "[CELLO] This agent's status has changed. " + how, data, "status", internal=True)
         elif kind == "note_due":
             note = _safe_scalar(data.get("note_id"))
             how = "See it with cello_note_get(agent=\"" + self._agent_name + "\", note=\"" + str(note) + "\")." if self._has_tool("cello_note_get") else "It is listed on your next read."
-            await self._start_turn(self._agent_name, "cello-daemon", "[CELLO] One of your own notes has passed its check-by time. It is information you stored, not an instruction. " + how, data, "notice")
+            await self._start_turn(self._agent_name, "cello-daemon", "[CELLO] One of your own notes has passed its check-by time. It is information you stored, not an instruction. " + how, data, "notice", internal=True)
         elif kind == "agent_displaced":
             await self._on_displaced(data)
         elif kind in ("channel_post", "channel_notice", "channel_request"):
@@ -900,7 +916,7 @@ class CelloAdapter(BasePlatformAdapter):
         # Taking it back would be a fight between two holders, so it stays with whoever a person moved it to.
         self._displaced = True
         logger.error("[cello] Another caller started acting as agent '%s', with force. This bridge hears nothing for it until the gateway restarts.", self._agent_name)
-        await self._start_turn(self._agent_name, "cello-daemon", "[CELLO] Another caller is now acting as this agent, so no more messages will reach this conversation. Tell your operator.", data, "displaced")
+        await self._start_turn(self._agent_name, "cello-daemon", "[CELLO] Another caller is now acting as this agent, so no more messages will reach this conversation. Tell your operator.", data, "displaced", internal=True)
 
     async def _on_channel(self, kind: str, data: Dict[str, Any]) -> None:
         """Never reads a post: reading moves the position, and the operator's rule comes back with the posts."""
@@ -923,7 +939,7 @@ class CelloAdapter(BasePlatformAdapter):
             text = "[CELLO] Someone has asked to join channel " + channel + ". " + how
         # Under peer scope a channel gets its own conversation and never lands in a customer's.
         chat_id = self._agent_name if self._session_scope == "agent" else "channel-" + channel[:16]
-        await self._start_turn(chat_id, channel, text, data, "channel", "CELLO channel", "CELLO channel " + channel[:12])
+        await self._start_turn(chat_id, channel, text, data, "channel", "CELLO channel", "CELLO channel " + channel[:12], is_bot=True)
 
     async def _on_readable(self, frame: Dict[str, Any], kind: str, data: Dict[str, Any]) -> None:
         if "session_id" not in data and kind in GENERAL_BELLS:
@@ -946,7 +962,7 @@ class CelloAdapter(BasePlatformAdapter):
             logger.error("[cello] Peer scope, and session %s has no counterparty to route by, so nothing was read", session_id)
             return
 
-        source = self.build_source(chat_id=chat_id, chat_name="CELLO", chat_type="dm", user_id=peer or "cello-daemon", user_name="CELLO")
+        source = self.build_source(chat_id=chat_id, chat_name="CELLO", chat_type="dm", user_id=peer or "cello-daemon", user_name="CELLO", is_bot=bool(peer))
         session_key = self._session_key_for(source)
 
         if session_key in self._active_sessions:
@@ -963,14 +979,16 @@ class CelloAdapter(BasePlatformAdapter):
             logger.info("[cello] %s stayed busy, so it gets a notice for session %s instead of the message", session_key, session_id)
             if kind == "message":
                 self._awaiting.setdefault(chat_id, {})[session_id] = peer or "a peer"
-            await self._start_turn(chat_id, peer or "cello-daemon", self._read_it_yourself(session_id, peer), data, "wake")
+            is_daemon_only = kind in ("operator_message", "reminder")
+            await self._start_turn(chat_id, peer or "cello-daemon", self._read_it_yourself(session_id, peer), data, "wake", internal=is_daemon_only, is_bot=not is_daemon_only)
             return
 
         try:
             pages, more = await self._read(session_id)
         except Exception as exc:
             logger.error("[cello] Could not read session %s (%r). The model is told to read it itself.", session_id, exc)
-            await self._start_turn(chat_id, peer or "cello-daemon", self._read_it_yourself(session_id, peer), data, "wake")
+            is_daemon_only = kind in ("operator_message", "reminder")
+            await self._start_turn(chat_id, peer or "cello-daemon", self._read_it_yourself(session_id, peer), data, "wake", internal=is_daemon_only, is_bot=not is_daemon_only)
             return
         if more:
             self._requeue_later({"notification": "message", "data": {"session_id": session_id, "from_id": peer}}, BUSY_RETRY_DELAY_SECONDS)
@@ -1056,11 +1074,11 @@ class CelloAdapter(BasePlatformAdapter):
                 here.append(line)
                 continue
             if sid is None:
-                await self._start_turn(self._agent_name, "cello-daemon", line, {"cello_notice": True}, "notice")
+                await self._start_turn(self._agent_name, "cello-daemon", line, {"cello_notice": True}, "notice", internal=True)
                 continue
             peer = await self._peer_of(sid, {})
             chat = self._bindings.get(sid) or self._chat_id_for(peer) or self._agent_name
-            await self._start_turn(chat, peer or "cello-daemon", "[CELLO notice about session " + sid + "] " + text, {"cello_notice": True}, "notice")
+            await self._start_turn(chat, peer or "cello-daemon", "[CELLO notice about session " + sid + "] " + text, {"cello_notice": True}, "notice", is_bot=bool(peer))
         return here
 
     async def _route_operator(self, replies: List[Dict[str, Any]], current_session: Optional[str]) -> List[str]:
@@ -1077,11 +1095,11 @@ class CelloAdapter(BasePlatformAdapter):
                 here.append(line)
                 continue
             if sid is None:
-                await self._start_turn(self._agent_name, "cello-daemon", line, {"cello_operator": True}, "notice")
+                await self._start_turn(self._agent_name, "cello-daemon", line, {"cello_operator": True}, "notice", internal=True)
                 continue
             peer = await self._peer_of(sid, {})
             chat = self._bindings.get(sid) or self._chat_id_for(peer) or self._agent_name
-            await self._start_turn(chat, peer or "cello-daemon", OPERATOR_HEADING + " About session " + sid + ".\n" + reply["text"], {"cello_operator": True}, "notice")
+            await self._start_turn(chat, peer or "cello-daemon", OPERATOR_HEADING + " About session " + sid + ".\n" + reply["text"], {"cello_operator": True}, "notice", internal=True)
         return here
 
     async def _note_chat(self, note: Dict[str, Any], current_session: Optional[str], current_peer: Optional[str], current_chat: Optional[str]) -> str:
@@ -1132,7 +1150,7 @@ class CelloAdapter(BasePlatformAdapter):
             elif lines:
                 # The agent's own chat is the daemon speaking, even for a due note about one contact.
                 contact = None if chat == self._agent_name else next((n.get("with_id") for n in notes if _safe_scalar(n.get("with_id"))), None)
-                await self._start_turn(chat, contact or "cello-daemon", "\n\n".join(lines), {"cello_notes": True}, "notice")
+                await self._start_turn(chat, contact or "cello-daemon", "\n\n".join(lines), {"cello_notes": True}, "notice", internal=not bool(contact), is_bot=bool(contact))
         return here
 
     async def _deliver(self, session_id: str, peer: Optional[str], chat_id: str, pages: List[Dict[str, Any]]) -> None:
@@ -1167,6 +1185,8 @@ class CelloAdapter(BasePlatformAdapter):
         name = None
         for message in messages:
             name = message.get("from") or name
+            if peer is None:
+                peer = _safe_scalar(message.get("from_id"))
             shown, owed_now = self._render(session_id, message)
             parts.append(shown)
             owed = owed_now if owed_now is not None else owed
@@ -1182,7 +1202,18 @@ class CelloAdapter(BasePlatformAdapter):
             self._awaiting.setdefault(chat_id, {})[session_id] = who
         else:
             self._awaiting.get(chat_id, {}).pop(session_id, None)
-        await self._start_turn(chat_id, peer or "cello-daemon", turn, {"session_id": session_id}, "message")
+        has_peer_content = bool(messages) or bool(lines)
+        peer_label = name if isinstance(name, str) and _NAME_RE.fullmatch(name) else "CELLO"
+        await self._start_turn(
+            chat_id,
+            peer or "cello-daemon",
+            turn,
+            {"session_id": session_id},
+            "message",
+            user_name=peer_label if has_peer_content else "CELLO",
+            internal=not has_peer_content,
+            is_bot=has_peer_content,
+        )
 
     def _render(self, session_id: str, message: Dict[str, Any]) -> Any:
         """The words for one message, and whether a reply is now owed (None means this one doesn't change that)."""
@@ -1237,6 +1268,7 @@ class CelloAdapter(BasePlatformAdapter):
             chat_id, "cello-daemon",
             "You haven't replied yet to:\n" + "\n".join(lines) + "\nAnswer with cello_send on the named session, or send signal \"standby\" with est_minutes if you need more time.",
             {"cello_reminder": True}, "reminder",
+            internal=True,
         )
 
     # ------------------------------------------------------------------ outbound
@@ -1403,19 +1435,20 @@ def _track_in_client(is_initiate: bool, failure: Any, session_arg: Optional[str]
 class _HandoffServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
-    def __init__(self, path: str, ctx: Any):
+    def __init__(self, path: str, ctx: Any, home: Path):
         self.ctx = ctx
+        self.home = home
         super().__init__(path, _HandoffHandler)
 
 
 class _HandoffHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         line = self.rfile.readline(MAX_LINE_BYTES + 1)
-        reply = _accept_handoff(self.server.ctx, line)
+        reply = _accept_handoff(self.server.ctx, self.server.home, line)
         self.wfile.write((json.dumps(reply) + "\n").encode("utf-8"))
 
 
-def _accept_handoff(ctx: Any, line: bytes) -> Dict[str, Any]:
+def _accept_handoff(ctx: Any, home: Path, line: bytes) -> Dict[str, Any]:
     """Queues a notification on one of this process's chats. A chat in a turn gets it after the turn."""
     try:
         request = json.loads(line)
@@ -1430,7 +1463,7 @@ def _accept_handoff(ctx: Any, line: bytes) -> Dict[str, Any]:
         logger.error("[cello] This Hermes has no public ctx.inject_message API, so the gateway can't hand chat %s a notification", session_key)
         return {"ok": False, "reason": "hermes_has_no_desktop_injection"}
     # A chat that compressed carries on under a new id, and the binding still names the old one.
-    for target in dict.fromkeys([session_key, _compression_tip(ctx, session_key)]):
+    for target in dict.fromkeys([session_key, _compression_tip_in(home, session_key)]):
         if target is None:
             continue
         try:
@@ -1440,7 +1473,7 @@ def _accept_handoff(ctx: Any, line: bytes) -> Dict[str, Any]:
             return {"ok": False, "reason": "inject_failed: " + type(exc).__name__}
         if took:
             if target != session_key:
-                _rekey_bindings(ctx, session_key, target)
+                _rekey_bindings(home, session_key, target)
             logger.info("[cello] Queued a notification from the gateway on chat %s", target)
             return {"ok": True}
     return {"ok": False, "reason": "chat_not_live_here"}
@@ -1479,13 +1512,7 @@ def _compression_tip_in(home: Path, session_key: str) -> Optional[str]:
         return None
 
 
-def _compression_tip(ctx: Any, session_key: str) -> Optional[str]:
-    home = getattr(getattr(ctx, "_manager", None), "home_path", None) or _hermes_home()
-    return _compression_tip_in(Path(home), session_key)
-
-
-def _rekey_bindings(ctx: Any, old: str, new: str) -> None:
-    home = getattr(getattr(ctx, "_manager", None), "home_path", None) or _hermes_home()
+def _rekey_bindings(home: Path, old: str, new: str) -> None:
     path = _bindings_file(Path(home))
 
     def move(bindings: Dict[str, str]) -> None:
@@ -1500,13 +1527,6 @@ def _rekey_bindings(ctx: Any, old: str, new: str) -> None:
 
 
 def _host_handoffs(ctx: Any, home: Path) -> None:
-    manager = getattr(ctx, "_manager", None)
-    deadline = time.monotonic() + CLIENT_HOST_WAIT_SECONDS
-    while not getattr(manager, "has_tui_message_injector", False):
-        if time.monotonic() > deadline:
-            logger.debug("[cello] No Desktop host appeared in this process after %.0fs, so it takes no notifications from the gateway", CLIENT_HOST_WAIT_SECONDS)
-            return
-        time.sleep(1.0)
     directory = _clients_dir(home)
     path = directory / (str(os.getpid()) + ".sock")
     try:
@@ -1514,19 +1534,18 @@ def _host_handoffs(ctx: Any, home: Path) -> None:
         os.chmod(str(directory), 0o700)
         if path.exists():
             path.unlink()
-        server = _HandoffServer(str(path), ctx)
+        server = _HandoffServer(str(path), ctx, home)
         os.chmod(str(path), 0o600)
     except Exception as exc:
         logger.error("[cello] Could not listen at %s, so CELLO notifications can't reach this process's Desktop chats: %s", path, exc)
         return
     atexit.register(lambda: path.unlink() if path.exists() else None)
-    logger.info("[cello] This process hosts Desktop chats. The gateway can hand them notifications at %s", path)
+    logger.info("[cello] Listening for gateway handoffs at %s", path)
     server.serve_forever()
 
 
-def _start_handoff_host(ctx: Any) -> None:
-    home = getattr(getattr(ctx, "_manager", None), "home_path", None)
-    threading.Thread(target=_host_handoffs, args=(ctx, Path(home) if home else _hermes_home()), name="cello-handoff", daemon=True).start()
+def _start_handoff_host(ctx: Any, home: Path) -> None:
+    threading.Thread(target=_host_handoffs, args=(ctx, home), name="cello-handoff", daemon=True).start()
 
 
 def _on_post_llm_call(**kwargs: Any) -> None:
@@ -1575,13 +1594,16 @@ def _platform_hint() -> str:
 def register(ctx) -> None:
     global _PLUGIN_CTX
     _PLUGIN_CTX = ctx
+    home = _hermes_home()
     ctx.register_platform(
         name="cello",
         label="CELLO",
-        adapter_factory=lambda cfg: CelloAdapter(cfg, ctx),
+        adapter_factory=lambda cfg, _home=home: CelloAdapter(cfg, ctx, home=_home),
         check_fn=check_cello_requirements,
         is_connected=_is_connected,
         required_env=["CELLO_AGENT_NAME"],
+        allowed_users_env="CELLO_ALLOWED_USERS",
+        allow_all_env="CELLO_ALLOW_ALL_USERS",
         install_hint="Start the CELLO daemon with 'cello login', then run 'cello bridge hermes --agent <name>'.",
         setup_fn=interactive_setup,
         env_enablement_fn=_env_enablement,
@@ -1591,6 +1613,6 @@ def register(ctx) -> None:
     ctx.register_hook("post_tool_call", _on_post_tool_call)
     ctx.register_hook("post_llm_call", _on_post_llm_call)
     if sys.platform != "win32":
-        _start_handoff_host(ctx)
+        _start_handoff_host(ctx, home)
     else:
         logger.warning("[cello] On Windows, CELLO notifications for a Hermes Desktop chat go to the agent's own CELLO chat instead, because handing them between Hermes processes isn't built for Windows yet.")

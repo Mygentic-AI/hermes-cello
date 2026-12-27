@@ -49,8 +49,10 @@ hermes plugins update cello
 | `CELLO_CALLER` | Caller identity shared between this plugin and the CELLO MCP server so both hold the same agent cleanly. |
 | `CELLO_SESSION_SCOPE` | `agent` (default: one conversation per CELLO agent) or `peer` (one isolated conversation per counterparty). |
 | `CELLO_CHANNEL_NOTIFICATIONS` | `on` (default: wake the agent on new posts in followed channels) or `off`. |
+| `CELLO_ALLOWED_USERS` | Comma-separated list of peer CELLO agent IDs (or channel IDs) allowed to drive turns in Hermes. Closed by default when unset. |
+| `CELLO_ALLOW_ALL_USERS` | Set to `true` to allow any peer admitted by the CELLO daemon to drive turns in Hermes without listing IDs in `CELLO_ALLOWED_USERS` (default: `false`). |
 
-Optional: `CELLO_HOME` overrides the default `~/.cello` daemon directory.
+Optional: `CELLO_HOME` overrides the default `~/.cello` daemon directory. Inbound peer messages are delivered as ordinary bot events (`is_bot=True`, `user_id` set to the peer's CELLO ID) and are denied by default until the peer is listed in `CELLO_ALLOWED_USERS`, approved via Hermes pairing, or `CELLO_ALLOW_ALL_USERS=true` is explicitly set.
 
 ---
 

@@ -45,3 +45,13 @@ requires_env:
     prompt: "CELLO channel notifications (on/off)"
     password: false
     category: setting
+  - name: CELLO_ALLOWED_USERS
+    description: "Comma-separated list of peer CELLO agent IDs (or channel IDs) allowed to drive turns in Hermes. Closed by default when unset."
+    prompt: "CELLO allowed peer agent IDs (comma-separated)"
+    password: false
+    category: setting
+  - name: CELLO_ALLOW_ALL_USERS
+    description: "Set to true to allow any peer admitted by the CELLO daemon to drive turns in Hermes without listing IDs in CELLO_ALLOWED_USERS (default: false)."
+    prompt: "Allow all CELLO peers? (true/false)"
+    password: false
+    category: setting

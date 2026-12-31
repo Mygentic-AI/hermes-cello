@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+from collections import deque
 import hashlib
 import hmac
 import json
@@ -386,6 +387,9 @@ class CelloAdapter(BasePlatformAdapter):
         # session_id -> the operator's admission rule, shown once with the session's first turn.
         self._admission: Dict[str, List[str]] = {}
         self._peers: Dict[str, str] = {}
+        # Per-session FIFO overflow for queued turns that must not be merged into
+        # _pending_messages (different sender or different internal flag).
+        self._pending_queue: Dict[str, deque] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         if self._agent_name:
             _ADAPTERS[self._agent_name] = self
@@ -596,6 +600,7 @@ class CelloAdapter(BasePlatformAdapter):
             if task is not None and not task.done():
                 task.cancel()
         self._retry_tasks.clear()
+        self._pending_queue.clear()
         self._read_task = self._reconnect_task = self._wake_task = None
         await self._teardown_socket()
         self._mark_disconnected()
@@ -807,14 +812,127 @@ class CelloAdapter(BasePlatformAdapter):
             thread_sessions_per_user=self.config.extra.get("thread_sessions_per_user", False),
         )
 
+    def _is_peer_authorized(self, user_id: Optional[str], chat_id: Optional[str] = None) -> bool:
+        """Default-deny sender authorization check, run before Desktop or gateway delivery.
+
+        Uses Hermes's gateway authorization callback when attached (covering CELLO_ALLOWED_USERS,
+        CELLO_ALLOW_ALL_USERS, GATEWAY_ALLOWED_USERS, GATEWAY_ALLOW_ALL_USERS, and PairingStore).
+        Falls back to the same env/config allowlist rules when no callback is attached, and
+        always fails closed (returns False) on missing sender IDs, missing allowlists, or errors.
+        """
+        sender = str(user_id or "").strip()
+        if not sender:
+            return False
+        auth_check = getattr(self, "_authorization_check", None)
+        if callable(auth_check):
+            try:
+                return bool(auth_check(sender, "dm", chat_id or ""))
+            except Exception as exc:
+                logger.warning("[cello] Authorization check failed for sender %r (%r); denying", sender, exc)
+                return False
+        if _get_cello_env("CELLO_ALLOW_ALL_USERS").lower() in {"true", "1", "yes"}:
+            return True
+        if _get_cello_env("GATEWAY_ALLOW_ALL_USERS").lower() in {"true", "1", "yes"}:
+            return True
+        allowed_ids = set()
+        for env_name in ("CELLO_ALLOWED_USERS", "GATEWAY_ALLOWED_USERS"):
+            raw_list = _get_cello_env(env_name)
+            if raw_list:
+                allowed_ids.update(uid.strip() for uid in raw_list.split(",") if uid.strip())
+        extra_allow = (self.config.extra or {}).get("allow_from")
+        if isinstance(extra_allow, str):
+            allowed_ids.update(uid.strip() for uid in extra_allow.split(",") if uid.strip())
+        elif isinstance(extra_allow, (list, tuple, set)):
+            allowed_ids.update(str(uid).strip() for uid in extra_allow if str(uid).strip())
+        if "*" in allowed_ids or sender in allowed_ids:
+            return True
+        return False
+
+    def _is_source_authorized(self, source: Any) -> bool:
+        if source is None:
+            return False
+        return self._is_peer_authorized(
+            getattr(source, "user_id", None),
+            chat_id=getattr(source, "chat_id", None),
+        )
+
+    @staticmethod
+    def _event_sender_key(event: MessageEvent) -> Optional[tuple]:
+        source = getattr(event, "source", None)
+        if source is None:
+            return None
+        user_id = str(getattr(source, "user_id", "") or "").strip()
+        if not user_id:
+            return None
+        return (
+            bool(getattr(event, "internal", False)),
+            bool(getattr(source, "is_bot", False)),
+            user_id,
+        )
+
+    @classmethod
+    def _can_merge_pending_events(cls, existing: MessageEvent, incoming: MessageEvent) -> bool:
+        """Only merge consecutive pending text events from the exact same sender with the same
+        internal and bot flags. Never combine different senders or mix internal notices with peer text."""
+        if bool(getattr(existing, "internal", False)) != bool(getattr(incoming, "internal", False)):
+            return False
+        existing_key = cls._event_sender_key(existing)
+        incoming_key = cls._event_sender_key(incoming)
+        return existing_key is not None and existing_key == incoming_key
+
+    def _promote_next_pending(self, session_key: str) -> None:
+        if session_key in self._pending_messages:
+            return
+        queue = self._pending_queue.get(session_key)
+        if not queue:
+            return
+        self._pending_messages[session_key] = queue.popleft()
+        if not queue:
+            self._pending_queue.pop(session_key, None)
+
+    def _queue_pending_event(self, session_key: str, event: MessageEvent) -> None:
+        self._promote_next_pending(session_key)
+        existing = self._pending_messages.get(session_key)
+        queue = self._pending_queue.get(session_key)
+        if existing is None:
+            self._pending_messages[session_key] = event
+            return
+        if not queue and self._can_merge_pending_events(existing, event):
+            merge_pending_message_event(self._pending_messages, session_key, event, merge_text=True)
+            return
+        if queue is None:
+            queue = deque()
+            self._pending_queue[session_key] = queue
+        if queue and self._can_merge_pending_events(queue[-1], event):
+            if event.text:
+                queue[-1].text = f"{queue[-1].text}\n{event.text}" if queue[-1].text else event.text
+            return
+        if len(queue) >= WAKE_QUEUE_MAX:
+            logger.error("[cello] Pending queue for %s is full (%d), dropping event %s", session_key, WAKE_QUEUE_MAX, event.message_id)
+            return
+        queue.append(event)
+
+    async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
+        self._promote_next_pending(session_key)
+        try:
+            await super()._process_message_background(event, session_key)
+        finally:
+            self._promote_next_pending(session_key)
+
     async def handle_message(self, event: MessageEvent) -> None:
         if not self._message_handler:
             logger.error("[cello] A turn arrived with no gateway handler attached, so it was dropped: %s", event.message_id)
             return
+        if not getattr(event, "internal", False) and not self._is_source_authorized(event.source):
+            logger.warning(
+                "[cello] Dropping event %s from unauthorized sender %r",
+                event.message_id,
+                getattr(getattr(event, "source", None), "user_id", None),
+            )
+            return
         session_key = self._session_key_for(event.source)
         if session_key in self._active_sessions:
-            # merge_text, or the pending slot replaces the earlier arrival outright.
-            merge_pending_message_event(self._pending_messages, session_key, event, merge_text=True)
+            self._queue_pending_event(session_key, event)
             return
         await super().handle_message(event)
 
@@ -830,10 +948,7 @@ class CelloAdapter(BasePlatformAdapter):
         *,
         internal: bool = False,
         is_bot: bool = False,
-    ) -> None:
-        landing = self._landing_for(raw.get("session_id") if isinstance(raw, dict) else None)
-        if landing and await self._wake_landing(landing, text):
-            return
+    ) -> bool:
         source = self.build_source(
             chat_id=chat_id,
             chat_name=chat_name,
@@ -842,6 +957,17 @@ class CelloAdapter(BasePlatformAdapter):
             user_name=user_name,
             is_bot=is_bot,
         )
+        if not internal and not self._is_source_authorized(source):
+            logger.warning(
+                "[cello] Dropping %s turn from unauthorized sender %r (chat=%s)",
+                kind,
+                user_id,
+                chat_id,
+            )
+            return False
+        landing = self._landing_for(raw.get("session_id") if isinstance(raw, dict) else None)
+        if landing and await self._wake_landing(landing, text):
+            return True
         await self.handle_message(MessageEvent(
             text=text,
             message_type=MessageType.TEXT,
@@ -850,6 +976,7 @@ class CelloAdapter(BasePlatformAdapter):
             message_id="cello-" + kind + "-" + uuid.uuid4().hex[:8],
             internal=internal,
         ))
+        return True
 
     # ------------------------------------------------------------------ bells
 
@@ -962,7 +1089,13 @@ class CelloAdapter(BasePlatformAdapter):
             logger.error("[cello] Peer scope, and session %s has no counterparty to route by, so nothing was read", session_id)
             return
 
-        source = self.build_source(chat_id=chat_id, chat_name="CELLO", chat_type="dm", user_id=peer or "cello-daemon", user_name="CELLO", is_bot=bool(peer))
+        is_daemon_only = kind in ("operator_message", "reminder")
+        sender_id = "cello-daemon" if is_daemon_only else (peer or "")
+        if kind not in ("operator_message", "reminder", "notice") and not self._is_peer_authorized(sender_id, chat_id=chat_id):
+            logger.warning("[cello] Dropping '%s' bell from unauthorized peer %r on session %s", kind, sender_id, session_id)
+            return
+
+        source = self.build_source(chat_id=chat_id, chat_name="CELLO", chat_type="dm", user_id=sender_id, user_name="CELLO", is_bot=not is_daemon_only)
         session_key = self._session_key_for(source)
 
         if session_key in self._active_sessions:
@@ -977,18 +1110,16 @@ class CelloAdapter(BasePlatformAdapter):
                 self._awaiting.get(chat_id, {}).pop(session_id, None)
                 return
             logger.info("[cello] %s stayed busy, so it gets a notice for session %s instead of the message", session_key, session_id)
-            if kind == "message":
+            accepted = await self._start_turn(chat_id, sender_id, self._read_it_yourself(session_id, peer), data, "wake", internal=is_daemon_only, is_bot=not is_daemon_only)
+            if accepted and kind == "message":
                 self._awaiting.setdefault(chat_id, {})[session_id] = peer or "a peer"
-            is_daemon_only = kind in ("operator_message", "reminder")
-            await self._start_turn(chat_id, peer or "cello-daemon", self._read_it_yourself(session_id, peer), data, "wake", internal=is_daemon_only, is_bot=not is_daemon_only)
             return
 
         try:
             pages, more = await self._read(session_id)
         except Exception as exc:
             logger.error("[cello] Could not read session %s (%r). The model is told to read it itself.", session_id, exc)
-            is_daemon_only = kind in ("operator_message", "reminder")
-            await self._start_turn(chat_id, peer or "cello-daemon", self._read_it_yourself(session_id, peer), data, "wake", internal=is_daemon_only, is_bot=not is_daemon_only)
+            await self._start_turn(chat_id, sender_id, self._read_it_yourself(session_id, peer), data, "wake", internal=is_daemon_only, is_bot=not is_daemon_only)
             return
         if more:
             self._requeue_later({"notification": "message", "data": {"session_id": session_id, "from_id": peer}}, BUSY_RETRY_DELAY_SECONDS)
@@ -1068,9 +1199,9 @@ class CelloAdapter(BasePlatformAdapter):
             line = "[CELLO notice] " + text
             sid = _safe_scalar(notice.get("session_id"))
             logger.info("[cello] Notice for session %s: %s", sid, text)
-            # Only a read of a session has a turn to put these in. A read of none has no turn, so nothing counts as "here":
-            # with both ids empty they once matched, went into a list nobody used, and were never shown.
-            if current_session is not None and (sid == current_session or (sid is None and self._session_scope == "agent")):
+            # Keep daemon-wide internal notices (sid is None) separate from peer turns; only
+            # notices scoped to current_session ride along with that session's peer turn.
+            if current_session is not None and sid == current_session:
                 here.append(line)
                 continue
             if sid is None:
@@ -1078,7 +1209,15 @@ class CelloAdapter(BasePlatformAdapter):
                 continue
             peer = await self._peer_of(sid, {})
             chat = self._bindings.get(sid) or self._chat_id_for(peer) or self._agent_name
-            await self._start_turn(chat, peer or "cello-daemon", "[CELLO notice about session " + sid + "] " + text, {"cello_notice": True}, "notice", is_bot=bool(peer))
+            await self._start_turn(
+                chat,
+                peer or "",
+                "[CELLO notice about session " + sid + "] " + text,
+                {"cello_notice": True, "session_id": sid},
+                "notice",
+                internal=False,
+                is_bot=True,
+            )
         return here
 
     async def _route_operator(self, replies: List[Dict[str, Any]], current_session: Optional[str]) -> List[str]:
@@ -1089,9 +1228,8 @@ class CelloAdapter(BasePlatformAdapter):
             line = OPERATOR_HEADING + "\n" + reply["text"]
             sid = _safe_scalar(reply.get("session_id"))
             logger.info("[cello] The operator answered through %s, about session %s", reply.get("via"), sid)
-            # Only a read of a session has a turn to put these in. A read of none has no turn, so nothing counts as "here":
-            # with both ids empty they once matched, went into a list nobody used, and were never shown.
-            if current_session is not None and (sid == current_session or (sid is None and self._session_scope == "agent")):
+            # Keep general operator replies (sid is None) separate from peer turns.
+            if current_session is not None and sid == current_session:
                 here.append(line)
                 continue
             if sid is None:
@@ -1099,7 +1237,14 @@ class CelloAdapter(BasePlatformAdapter):
                 continue
             peer = await self._peer_of(sid, {})
             chat = self._bindings.get(sid) or self._chat_id_for(peer) or self._agent_name
-            await self._start_turn(chat, peer or "cello-daemon", OPERATOR_HEADING + " About session " + sid + ".\n" + reply["text"], {"cello_operator": True}, "notice", internal=True)
+            await self._start_turn(
+                chat,
+                "cello-daemon",
+                OPERATOR_HEADING + " About session " + sid + ".\n" + reply["text"],
+                {"cello_operator": True, "session_id": sid},
+                "notice",
+                internal=True,
+            )
         return here
 
     async def _note_chat(self, note: Dict[str, Any], current_session: Optional[str], current_peer: Optional[str], current_chat: Optional[str]) -> str:
@@ -1168,14 +1313,12 @@ class CelloAdapter(BasePlatformAdapter):
             noted += await self._route_notes(page.get("notes"), session_id, peer, chat_id)
             for held in page.get("policies") or []:
                 rules += _policy_lines(held)
-        # Policies first, then Reminders, which rank below them, then what the operator said.
-        rules += reminded + await self._route_operator(replies, session_id)
-        # The agent's own notes last, under their own heading: they are information, and rank with nothing.
-        rules += noted
+        # Policies apply to peer messages; reminders, operator replies, and notes are internal.
+        internal_blocks: List[str] = reminded + await self._route_operator(replies, session_id) + noted
         for held in pages[-1].get("still_screening") or [] if pages else []:
             logger.info("[cello] Session %s: position %s is still being screened", session_id, held.get("position"))
         lines = await self._route_notices(notices, session_id)
-        if not messages and not lines and not rules:
+        if not messages and not lines and not rules and not internal_blocks:
             # Already read, by a turn that called cello_receive itself. There's nothing to say.
             logger.debug("[cello] Nothing new on session %s", session_id)
             return
@@ -1197,23 +1340,46 @@ class CelloAdapter(BasePlatformAdapter):
                 "[CELLO] " + who + " on session " + session_id + ". Nothing you write here reaches them. To answer, call cello_send(agent=\""
                 + self._agent_name + "\", session_id=\"" + session_id + "\", text=..., signal=\"over\"), or signal \"standby\" with est_minutes if you need more time.\n\n"
             )
-        turn = "\n\n".join(rules + ([heading + "\n\n".join(parts)] if parts else []) + lines)
-        if owed:
+        has_peer_content = bool(messages) or bool(lines)
+        # Keep internal daemon/operator blocks strictly separate from peer messages.
+        if internal_blocks:
+            await self._start_turn(
+                chat_id,
+                "cello-daemon",
+                "\n\n".join(internal_blocks),
+                {"session_id": session_id},
+                "notice",
+                internal=True,
+                is_bot=False,
+            )
+        if not has_peer_content:
+            if rules:
+                await self._start_turn(
+                    chat_id,
+                    "cello-daemon",
+                    "\n\n".join(rules),
+                    {"session_id": session_id},
+                    "notice",
+                    internal=True,
+                    is_bot=False,
+                )
+            return
+        peer_turn = "\n\n".join(rules + ([heading + "\n\n".join(parts)] if parts else []) + lines)
+        peer_label = name if isinstance(name, str) and _NAME_RE.fullmatch(name) else "CELLO"
+        accepted = await self._start_turn(
+            chat_id,
+            peer or "",
+            peer_turn,
+            {"session_id": session_id},
+            "message",
+            user_name=peer_label,
+            internal=False,
+            is_bot=True,
+        )
+        if accepted and owed:
             self._awaiting.setdefault(chat_id, {})[session_id] = who
         else:
             self._awaiting.get(chat_id, {}).pop(session_id, None)
-        has_peer_content = bool(messages) or bool(lines)
-        peer_label = name if isinstance(name, str) and _NAME_RE.fullmatch(name) else "CELLO"
-        await self._start_turn(
-            chat_id,
-            peer or "cello-daemon",
-            turn,
-            {"session_id": session_id},
-            "message",
-            user_name=peer_label if has_peer_content else "CELLO",
-            internal=not has_peer_content,
-            is_bot=has_peer_content,
-        )
 
     def _render(self, session_id: str, message: Dict[str, Any]) -> Any:
         """The words for one message, and whether a reply is now owed (None means this one doesn't change that)."""
